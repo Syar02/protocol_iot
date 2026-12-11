@@ -1,0 +1,23 @@
+# Kredensial perangkat (password MQTT, kode klaim). Jangan pernah di-commit.
+# Salin secrets.example.h menjadi secrets.h di folder perangkat.
+secrets.h
+
+# Label produksi: QR-nya berisi kode klaim
+**/produksi/label-*.png
+
+# File password broker (hash). Ada di C:\mosquitto\config, bukan di repo.
+broker/passwd
+
+# Salinan baca .docx dibuat dari README.md (biner, tidak perlu dilacak)
+README.docx
+
+# Sisa build / editor
+build/
+*.bin
+*.elf
+*.map
+.vscode/
+__pycache__/
+
+# Gambar .jpg (diagram alur, foto) hanya disimpan lokal, tidak diunggah
+*.jpg

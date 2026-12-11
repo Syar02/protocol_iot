@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dashboard Cahaya - MQTT over WebSocket</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; background: #f4f6f8; color: #222; }
+  h1 { font-size: 20px; }
+  .card { background: #fff; border-radius: 8px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.1); }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .val { font-size: 28px; font-weight: 600; }
+  .label { font-size: 13px; color: #666; }
+  .on { color: #1a7f37; } .off { color: #b42318; }
+  input { padding: 6px 8px; border: 1px solid #ccc; border-radius: 4px; width: 200px; }
+  button { padding: 6px 14px; border: 0; border-radius: 4px; background: #2563eb; color: #fff; cursor: pointer; }
+  pre { background: #111; color: #9f9; padding: 10px; border-radius: 6px; max-height: 200px; overflow: auto; font-size: 12px; }
+  nav { margin-bottom: 12px; font-size: 14px; }
+  nav a { margin-right: 16px; color: #2563eb; text-decoration: none; }
+  nav a.active { font-weight: 600; color: #222; }
+</style>
+</head>
+<body>
+
+<nav><a href="index.html">Suhu (TMP-LAB-00001)</a><a href="cahaya.html" class="active">Cahaya (LUX-LAB-00002)</a></nav>
+<h1>Dashboard Cahaya Ruangan</h1>
+
+<div class="card">
+  <div class="row">
+    <div>
+      <div class="label">Broker WebSocket</div>
+      <input id="broker" value="ws://192.168.1.25:9002">
+    </div>
+    <div>
+      <div class="label">Username</div>
+      <input id="user" value="dashboard" autocomplete="username">
+    </div>
+    <div>
+      <div class="label">Password</div>
+      <input id="pass" type="password" autocomplete="current-password">
+    </div>
+    <button id="btnConnect">Hubungkan</button>
+    <span id="conn" class="off">Belum terhubung</span>
+  </div>
+</div>
+
+<div class="card">
+  <div class="row" style="gap:40px">
+    <div><div class="label">Intensitas cahaya</div><div class="val" id="lux">--</div></div>
+    <div><div class="label">Setpoint</div><div class="val" id="sp">--</div></div>
+    <div><div class="label">Status ESP32</div><div class="val" id="sta">--</div></div>
+  </div>
+  <div class="row label" style="margin-top:10px;gap:24px">
+    <span>Diukur: <b id="measured">--</b></span>
+    <span>Boot: <b id="bootInfo">--</b></span>
+    <span>Data tertunda diterima: <b id="lateCount">0</b></span>
+    <span>Event terakhir: <b id="lastEvt">--</b></span>
+  </div>
+</div>
+
+<div class="card">
+  <div class="label">Kirim setpoint target cahaya (0 - 65535 lx)</div>
+  <div class="row">
+    <input id="spInput" type="number" step="10" min="0" max="65535" value="300">
+    <button id="btnSend">Kirim</button>
+    <span id="ackMsg" class="label"></span>
+  </div>
+</div>
+
+<div class="card">
+  <div class="label">Log MQTT</div>
+  <pre id="log"></pre>
+</div>
+
+<script src="https://unpkg.com/mqtt@5/dist/mqtt.min.js"></script>
+<script>
+  // Kontrak v1: topic dev/<serial>/... (lihat repository iot-contract)
+  const SERIAL = 'LUX-LAB-00002';
+  const BASE = `dev/${SERIAL}`;
+  const TOPIC = {
+    tlm: `${BASE}/tlm`,
+    sta: `${BASE}/sta`,
+    evt: `${BASE}/evt`,
+    cmd: `${BASE}/cmd`,
+    ack: `${BASE}/ack`,
+  };
+
+  // Jika halaman disajikan web server (http://host:8080), broker WebSocket ada
+  // di host yang sama, port 9002. Jika dibuka sebagai file lokal, pakai nilai bawaan.
+  const BROKER_WS_PORT = 9002;
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+    document.getElementById('broker').value = `${wsProto}://${location.hostname}:${BROKER_WS_PORT}`;
+  }
+
+  // Data dianggap "tertunda" jika diukur lebih dari ini sebelum diterima
+  const LATE_AFTER_SEC = 30;
+  let latest = null;     // {boot, seq} data terbaru yang ditampilkan
+  let lateCount = 0;
+
+  let client = null;
+  const logEl = document.getElementById('log');
+
+  function log(msg) {
+    const t = new Date().toLocaleTimeString();
+    logEl.textContent += `[${t}] ${msg}\n`;
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function setConn(ok) {
+    const el = document.getElementById('conn');
+    el.textContent = ok ? 'Terhubung' : 'Terputus';
+    el.className = ok ? 'on' : 'off';
+  }
+
+  function connect() {
+    if (client) client.end(true);
+
+    const url = document.getElementById('broker').value.trim();
+    client = mqtt.connect(url, {
+      clientId: 'dash-' + Math.random().toString(16).slice(2, 10),
+      username: document.getElementById('user').value.trim(),
+      password: document.getElementById('pass').value,
+      clean: true,
+      reconnectPeriod: 3000,
+    });
+
+    client.on('connect', () => {
+      setConn(true);
+      log('Terhubung ke ' + url);
+      client.subscribe([TOPIC.tlm, TOPIC.sta, TOPIC.evt, TOPIC.ack], { qos: 1 }, (err, granted) => {
+        if (err) {
+          log('Subscribe gagal: ' + err.message);
+          return;
+        }
+        // QoS 128 = broker menolak langganan (biasanya karena ACL akun)
+        const denied = (granted || []).filter((g) => g.qos === 128).map((g) => g.topic);
+        const ok = (granted || []).filter((g) => g.qos !== 128).map((g) => g.topic);
+        if (ok.length) log('Subscribe: ' + ok.join(', '));
+        if (denied.length) {
+          log('DITOLAK broker (cek username, gunakan akun "dashboard"): ' + denied.join(', '));
+        }
+      });
+    });
+
+    client.on('reconnect', () => log('Mencoba menyambung ulang...'));
+    client.on('close', () => setConn(false));
+    client.on('error', (err) => log('Error: ' + err.message));
+
+    client.on('message', (topic, payload) => {
+      const text = payload.toString();
+      log(`${topic} ${text}`);
+      let data;
+      try { data = JSON.parse(text); } catch { return; }
+
+      if (topic === TOPIC.tlm) {
+        // Data dari buffer ESP32 bisa datang terlambat. Angka live hanya
+        // diperbarui oleh data terbaru, diurutkan berdasarkan (boot, seq).
+        const isNewer = latest === null || data.boot === undefined ||
+          data.boot > latest.boot ||
+          (data.boot === latest.boot && data.seq > latest.seq);
+        const ageSec = data.ts ? Math.round(Date.now() / 1000 - data.ts) : null;
+        if (ageSec !== null && ageSec > LATE_AFTER_SEC) {
+          lateCount++;
+          document.getElementById('lateCount').textContent = lateCount;
+        }
+        if (!isNewer) return;
+        latest = { boot: data.boot, seq: data.seq };
+
+        const m = data.m || {}, c = data.c || {};
+        if (m.lux !== undefined) document.getElementById('lux').textContent = Math.round(m.lux) + ' lx';
+        if (c.sp !== undefined) document.getElementById('sp').textContent = Math.round(c.sp) + ' lx';
+        document.getElementById('measured').textContent = data.ts
+          ? new Date(data.ts * 1000).toLocaleString() +
+            (ageSec > LATE_AFTER_SEC ? ` (tertunda ${ageSec} dtk)` : '')
+          : 'jam ESP32 belum sinkron';
+      } else if (topic === TOPIC.sta) {
+        const el = document.getElementById('sta');
+        el.textContent = data.status;
+        el.className = data.status === 'online' ? 'val on' : 'val off';
+        if (data.boot !== undefined) {
+          document.getElementById('bootInfo').textContent =
+            `#${data.boot}` + (data.reset ? ` (reset: ${data.reset})` : '') +
+            (data.fw ? `, fw ${data.fw}` : '') +
+            (data.net && data.net.rssi !== undefined ? `, RSSI ${data.net.rssi} dBm` : '');
+        }
+      } else if (topic === TOPIC.evt) {
+        const when = data.ts ? new Date(data.ts * 1000).toLocaleTimeString() + ' ' : '';
+        document.getElementById('lastEvt').textContent =
+          when + data.type + (data.detail !== undefined ? ': ' + JSON.stringify(data.detail) : '');
+      } else if (topic === TOPIC.ack) {
+        const msg = data.ok
+          ? `ACK ${data.id}: OK` + (data.result && data.result.sp !== undefined ? `, setpoint ${data.result.sp}` : '')
+          : `ACK ${data.id}: ditolak ${data.code}` + (data.msg ? ` (${data.msg})` : '');
+        document.getElementById('ackMsg').textContent = msg;
+      }
+    });
+  }
+
+  function sendSetpoint() {
+    if (!client || !client.connected) {
+      log('Belum terhubung ke broker');
+      return;
+    }
+    const sp = parseFloat(document.getElementById('spInput').value);
+    if (isNaN(sp) || sp < 0 || sp > 65535) {
+      log('Setpoint harus 0 - 65535 lx');
+      return;
+    }
+    // Perintah kontrak v1; exp 60 detik agar perintah basi tidak dijalankan
+    const now = Math.floor(Date.now() / 1000);
+    const cmd = { v: 1, id: 'd-' + Date.now(), op: 'set', params: { sp: sp }, exp: now + 60 };
+    client.publish(TOPIC.cmd, JSON.stringify(cmd), { qos: 1 });
+    log(`${TOPIC.cmd} ${JSON.stringify(cmd)}`);
+  }
+
+  document.getElementById('btnConnect').addEventListener('click', connect);
+  document.getElementById('btnSend').addEventListener('click', sendSetpoint);
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+# Hak akses per akun MQTT (dipakai bersama oleh semua project)
+
+# Perangkat: username = serial, hanya boleh memakai topic dev/<serial>/... miliknya.
+# %u diganti Mosquitto dengan username akun yang sedang login.
+pattern write dev/%u/tlm
+pattern write dev/%u/sta
+pattern write dev/%u/evt
+pattern write dev/%u/ack
+pattern read  dev/%u/cmd
+pattern read  dev/%u/cfg
+
+# Dashboard / server: baca semua perangkat, kirim perintah dan konfigurasi
+user dashboard
+topic read  dev/#
+topic write dev/+/cmd
+topic write dev/+/cfg

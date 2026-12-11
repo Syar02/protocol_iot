@@ -1,0 +1,22 @@
+# Hak akses per akun MQTT (dipakai bersama oleh semua project)
+
+# Project 1 - ESP32 node suhu: hanya topic miliknya sendiri
+user esp32_node01
+topic write rumah1/suhu/node01/tlm
+topic write rumah1/suhu/node01/sta
+topic write rumah1/suhu/node01/ack
+topic read  rumah1/suhu/node01/cmd
+
+# Project 2 - ESP32 node cahaya: hanya topic miliknya sendiri
+user esp32_node02
+topic write rumah1/cahaya/node02/tlm
+topic write rumah1/cahaya/node02/sta
+topic write rumah1/cahaya/node02/ack
+topic read  rumah1/cahaya/node02/cmd
+
+# Dashboard: baca semua data, kirim perintah saja
+user dashboard
+topic read  rumah1/suhu/#
+topic write rumah1/suhu/+/cmd
+topic read  rumah1/cahaya/#
+topic write rumah1/cahaya/+/cmd

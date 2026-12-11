@@ -1,0 +1,487 @@
+/*
+  Project 2 - Monitor intensitas cahaya (ESP32 DevKit 38 pin) + MQTT
+  Skema sama dengan Project 1 (satu IoT):
+    - waktu NTP, nomor urut data (boot + seq), setpoint tersimpan di NVS,
+      info boot dan alasan reset
+    - MQTT QoS 1 (espMqttClient) dan buffer store-and-forward di RAM
+    - coba ulang Wi-Fi otomatis (mis. reason=208)
+
+  Wiring (BH1750 dan LCD berbagi bus I2C yang sama):
+    BH1750 VCC  -> 3V3
+    BH1750 GND  -> GND
+    BH1750 SDA  -> GPIO 21
+    BH1750 SCL  -> GPIO 22
+    BH1750 ADDR -> GND atau dibiarkan (alamat 0x23). Jika ke 3V3, alamat 0x5C.
+    LCD 16x2 I2C VCC -> VIN (5V)
+    LCD 16x2 I2C GND -> GND
+    LCD 16x2 I2C SDA -> GPIO 21
+    LCD 16x2 I2C SCL -> GPIO 22
+
+  Library (Arduino Library Manager, kecuali disebut lain):
+    - BH1750 (Christopher Laws)
+    - LiquidCrystal I2C (Frank de Brabander, atau "LiquidCrystal_I2C")
+    - espMqttClient (Bert Melis), dipasang dari ZIP GitHub
+    - Async TCP (ESP32Async), dependensi espMqttClient
+    - ArduinoJson (Benoit Blanchon), versi 7
+
+  Topic:
+    rumah1/cahaya/node02/tlm  -> telemetri QoS 1: {"boot","seq","ts","up","lux","sp"}
+    rumah1/cahaya/node02/sta  -> status retained + LWT: {"status","boot","reset"}
+    rumah1/cahaya/node02/cmd  -> perintah, mis. {"id":"c1","setpoint":300}
+    rumah1/cahaya/node02/ack  -> balasan perintah
+
+  Setpoint = target intensitas cahaya (lux). Saat ini hanya disimpan dan
+  ditampilkan; belum ada aktuator (lampu/PWM).
+
+  Cara kerja buffer:
+    Setiap RECORD_INTERVAL_MS satu record disimpan ke ring buffer di RAM,
+    terhubung atau tidak. Saat MQTT terhubung, record diserahkan ke espMqttClient
+    dari yang tertua, maksimal MAX_INFLIGHT sekaligus. Library menyimpan pesan
+    QoS 1 sampai broker membalas PUBACK dan mengirim ulang setelah tersambung
+    kembali. Jika buffer penuh, record tertua dibuang dan dihitung di "drop".
+    Buffer RAM hilang saat ESP32 mati atau restart.
+*/
+
+#include <Wire.h>
+#include <WiFi.h>
+#include <time.h>
+#include <Preferences.h>
+#include <esp_system.h>
+#include <espMqttClient.h>
+#include <ArduinoJson.h>
+#include <LiquidCrystal_I2C.h>
+#include <BH1750.h>
+#include "secrets.h"   // WIFI_SSID, WIFI_PASS, MQTT_USER, MQTT_PASS
+
+// ---------- Konfigurasi MQTT ----------
+const char* MQTT_HOST = "192.168.1.25";   // IP PC yang menjalankan Mosquitto
+const uint16_t MQTT_PORT = 1884;          // port TCP untuk ESP32
+const char* SITE_BASE = "rumah1/cahaya/node02";
+
+// ---------- Konfigurasi waktu (NTP, disimpan sebagai UTC) ----------
+const char* NTP_SERVER_1 = "pool.ntp.org";
+const char* NTP_SERVER_2 = "time.google.com";
+const time_t TIME_VALID_AFTER = 1700000000;  // epoch < ini berarti jam belum sinkron
+
+// ---------- Konfigurasi hardware ----------
+// Alamat BH1750 dideteksi otomatis: 0x23 (ADDR ke GND/dibiarkan) atau 0x5C (ADDR ke 3V3)
+#define BH1750_ADDR_LOW  0x23
+#define BH1750_ADDR_HIGH 0x5C
+#define LCD_ADDR    0x27       // coba 0x3F jika layar kosong
+#define LCD_COLS    16
+#define LCD_ROWS    2
+#define I2C_SDA     21
+#define I2C_SCL     22
+
+// ---------- Interval dan kapasitas ----------
+const unsigned long READ_INTERVAL_MS   = 1000;   // baca sensor + update LCD
+const unsigned long RECORD_INTERVAL_MS = 10000;  // simpan 1 record untuk dikirim
+const unsigned long RECONNECT_MS       = 5000;   // jeda coba ulang MQTT
+const unsigned long WIFI_RETRY_MS      = 10000;  // jeda coba ulang Wi-Fi bila belum tersambung
+const unsigned long SENSOR_RETRY_MS    = 5000;   // jeda inisialisasi ulang BH1750 bila error
+const size_t        BUFFER_CAPACITY    = 1000;   // 1000 x 10 s = ~2,8 jam
+const size_t        MAX_INFLIGHT       = 5;      // pesan di antrean library sekaligus
+const float SETPOINT_MIN = 0.0;
+const float SETPOINT_MAX = 65535.0;              // batas ukur BH1750
+const float SETPOINT_DEFAULT = 300.0;            // lux, umum untuk ruang kerja
+
+// ---------- Ring buffer ----------
+struct Record {
+  uint32_t ms;     // millis() saat diukur; ts dihitung saat dikirim
+  uint32_t seq;
+  float lux;
+  float sp;
+};
+
+Record ring[BUFFER_CAPACITY];
+size_t ringHead  = 0;   // indeks record tertua
+size_t ringCount = 0;
+uint32_t droppedCount = 0;
+
+bool ringPush(const Record &r) {
+  bool dropped = false;
+  if (ringCount == BUFFER_CAPACITY) {
+    ringHead = (ringHead + 1) % BUFFER_CAPACITY;   // buang yang tertua
+    ringCount--;
+    droppedCount++;
+    dropped = true;
+  }
+  ring[(ringHead + ringCount) % BUFFER_CAPACITY] = r;
+  ringCount++;
+  return !dropped;
+}
+
+const Record& ringFront() {
+  return ring[ringHead];
+}
+
+void ringPop() {
+  if (ringCount == 0) return;
+  ringHead = (ringHead + 1) % BUFFER_CAPACITY;
+  ringCount--;
+}
+
+// ---------- Objek ----------
+espMqttClient mqtt(espMqttClientTypes::UseInternalTask::NO);
+BH1750 lightMeter;
+uint8_t bh1750Addr = 0;   // 0 = belum ditemukan
+LiquidCrystal_I2C lcd(LCD_ADDR, LCD_COLS, LCD_ROWS);
+Preferences prefs;
+
+// espMqttClient hanya menyimpan pointer, jadi string ini harus tetap hidup.
+char topicTlm[64], topicSta[64], topicCmd[64], topicAck[64];
+char clientId[24];
+char willMsg[96];
+
+float setpoint = SETPOINT_DEFAULT;
+float lastLux  = NAN;
+bool  sensorOk = false;
+bool  sensorReady = false;
+
+uint32_t bootCount = 0;
+uint32_t nextSeq   = 0;
+const char* resetReason = "UNKNOWN";
+
+bool ntpStarted = false;
+unsigned long lastRead = 0;
+unsigned long lastRecord = 0;
+unsigned long lastReconnectAttempt = 0;
+unsigned long lastWifiAttempt = 0;
+unsigned long lastSensorInit = 0;
+uint32_t ackedCount = 0;
+
+// ---------- Utilitas ----------
+const char* resetReasonText(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXTERNAL";
+    case ESP_RST_SW:        return "SOFTWARE";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "UNKNOWN";
+  }
+}
+
+bool timeValid() {
+  return time(nullptr) > TIME_VALID_AFTER;
+}
+
+// Tulis satu baris, dipadatkan ke 16 karakter agar sisa teks lama terhapus
+void printLine(uint8_t row, const String &text) {
+  String line = text;
+  if (line.length() > LCD_COLS) {
+    line = line.substring(0, LCD_COLS);
+  }
+  while (line.length() < LCD_COLS) {
+    line += ' ';
+  }
+  lcd.setCursor(0, row);
+  lcd.print(line);
+}
+
+void updateLcd() {
+  // Baris 1, contoh: "Cahaya: 1234 lx"
+  if (sensorOk) {
+    printLine(0, "Cahaya: " + String((long)lroundf(lastLux)) + " lx");
+  } else {
+    printLine(0, "Cahaya: --");
+  }
+  // Baris 2, contoh: "SP:300 ON" atau "SP:300 OFF B12"
+  String line2 = "SP:" + String((long)lroundf(setpoint)) +
+                 (mqtt.connected() ? " ON" : " OFF");
+  if (ringCount > 0) {
+    line2 += " B" + String(ringCount);
+  }
+  printLine(1, line2);
+}
+
+// ---------- Sensor ----------
+bool i2cPresent(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+// Cetak semua perangkat di bus I2C, untuk diagnosa wiring
+void scanI2C() {
+  String found;
+  for (uint8_t addr = 0x08; addr < 0x78; addr++) {
+    if (i2cPresent(addr)) {
+      char buf[8];
+      snprintf(buf, sizeof(buf), " 0x%02X", addr);
+      found += buf;
+    }
+  }
+  Serial.print("[I2C] perangkat ditemukan:");
+  Serial.println(found.length() ? found : " (tidak ada)");
+}
+
+bool initSensor() {
+  scanI2C();
+  if (i2cPresent(BH1750_ADDR_LOW)) {
+    bh1750Addr = BH1750_ADDR_LOW;
+  } else if (i2cPresent(BH1750_ADDR_HIGH)) {
+    bh1750Addr = BH1750_ADDR_HIGH;
+  } else {
+    bh1750Addr = 0;
+    sensorReady = false;
+    Serial.println("BH1750 tidak menjawab di 0x23 maupun 0x5C. Cek VCC/GND, SDA=21, SCL=22.");
+    return false;
+  }
+
+  sensorReady = lightMeter.begin(BH1750::CONTINUOUS_HIGH_RES_MODE, bh1750Addr, &Wire);
+  Serial.printf("BH1750 di 0x%02X: %s\n", bh1750Addr, sensorReady ? "OK" : "gagal inisialisasi");
+  return sensorReady;
+}
+
+// ---------- MQTT ----------
+void publishStatusOnline() {
+  JsonDocument doc;
+  doc["status"] = "online";
+  doc["boot"]   = bootCount;
+  doc["reset"]  = resetReason;
+  char buf[128];
+  size_t n = serializeJson(doc, buf, sizeof(buf));
+  mqtt.publish(topicSta, 1, true, (const uint8_t*)buf, n);
+}
+
+void onMqttConnect(bool sessionPresent) {
+  Serial.printf("MQTT terhubung (buffer: %u record)\n", (unsigned)ringCount);
+  publishStatusOnline();
+  mqtt.subscribe(topicCmd, 1);
+}
+
+void onMqttDisconnect(espMqttClientTypes::DisconnectReason reason) {
+  Serial.printf("MQTT terputus, alasan=%u\n", static_cast<unsigned>(reason));
+}
+
+void onMqttPublish(uint16_t packetId) {
+  ackedCount++;   // broker sudah membalas PUBACK
+}
+
+void handleCommand(const uint8_t* payload, size_t len) {
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload, len);
+  if (err) {
+    Serial.print("JSON cmd tidak valid: ");
+    Serial.println(err.c_str());
+    return;
+  }
+
+  if (doc["setpoint"].isNull()) {
+    return;   // perintah tanpa setpoint diabaikan
+  }
+
+  float sp = doc["setpoint"].as<float>();
+  bool ok = (sp >= SETPOINT_MIN && sp <= SETPOINT_MAX);
+  if (ok && sp != setpoint) {
+    setpoint = sp;
+    prefs.putFloat("sp", setpoint);   // simpan agar bertahan saat restart
+  }
+
+  JsonDocument ack;
+  ack["id"] = doc["id"] | "";
+  ack["ok"] = ok;
+  ack["setpoint"] = setpoint;
+
+  char buf[160];
+  size_t n = serializeJson(ack, buf, sizeof(buf));
+  mqtt.publish(topicAck, 1, false, (const uint8_t*)buf, n);
+
+  Serial.print("Cmd setpoint -> ");
+  Serial.println(setpoint);
+}
+
+void onMqttMessage(const espMqttClientTypes::MessageProperties& properties,
+                   const char* topic, const uint8_t* payload,
+                   size_t len, size_t index, size_t total) {
+  // Payload perintah kecil; abaikan pesan yang datang terpotong-potong.
+  if (index != 0 || len != total) {
+    return;
+  }
+  if (strcmp(topic, topicCmd) == 0) {
+    handleCommand(payload, len);
+  }
+}
+
+// Serahkan record dari buffer ke library, tertua lebih dulu.
+void flushBuffer() {
+  if (!mqtt.connected()) return;
+
+  bool haveTime = timeValid();
+  time_t nowEpoch = time(nullptr);
+  uint32_t nowMs = millis();
+
+  while (ringCount > 0 && mqtt.queueSize() < MAX_INFLIGHT) {
+    const Record &r = ringFront();
+
+    JsonDocument doc;
+    doc["boot"] = bootCount;
+    doc["seq"]  = r.seq;
+    if (haveTime) {
+      // Waktu pengukuran = sekarang dikurangi umur record
+      doc["ts"] = (uint32_t)(nowEpoch - (time_t)((nowMs - r.ms) / 1000));
+    }
+    doc["up"]  = r.ms / 1000;
+    doc["lux"] = r.lux;
+    doc["sp"]  = r.sp;
+
+    char buf[192];
+    size_t n = serializeJson(doc, buf, sizeof(buf));
+    if (mqtt.publish(topicTlm, 1, false, (const uint8_t*)buf, n) == 0) {
+      break;   // gagal masuk antrean (mis. memori), coba lagi di putaran berikutnya
+    }
+    ringPop();
+  }
+}
+
+// ---------- Wi-Fi ----------
+// Log kejadian Wi-Fi agar penyebab gagal tersambung terlihat di Serial Monitor
+void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  switch (event) {
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+      Serial.println("[WiFi] tersambung ke AP, menunggu IP...");
+      break;
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      Serial.print("[WiFi] dapat IP: ");
+      Serial.println(WiFi.localIP());
+      break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      Serial.printf("[WiFi] terputus, reason=%u\n",
+                    (unsigned)info.wifi_sta_disconnected.reason);
+      break;
+    default:
+      break;
+  }
+}
+
+// Auto-reconnect bawaan tidak mencoba lagi untuk beberapa kode error, misalnya
+// reason=208 (router menolak sementara karena sesi lama sebelum restart masih
+// tercatat, umum pada router dengan PMF/802.11w). Jadi kita coba ulang sendiri.
+void maintainWifi(unsigned long now) {
+  if (WiFi.status() == WL_CONNECTED) return;
+  if (now - lastWifiAttempt < WIFI_RETRY_MS) return;
+  lastWifiAttempt = now;
+
+  Serial.printf("[WiFi] belum tersambung (status=%d), coba ulang...\n", (int)WiFi.status());
+  WiFi.disconnect();
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+}
+
+void maintainMqtt(unsigned long now) {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  if (!ntpStarted) {
+    configTime(0, 0, NTP_SERVER_1, NTP_SERVER_2);   // UTC
+    ntpStarted = true;
+    Serial.print("WiFi OK, IP: ");
+    Serial.println(WiFi.localIP());
+  }
+
+  if (mqtt.disconnected() && now - lastReconnectAttempt >= RECONNECT_MS) {
+    lastReconnectAttempt = now;
+    Serial.println("Menghubungkan MQTT...");
+    mqtt.connect();
+  }
+}
+
+// ---------- Setup & loop ----------
+void setup() {
+  Serial.begin(115200);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  lcd.init();
+  lcd.backlight();
+  initSensor();
+  lastSensorInit = millis();
+
+  // NVS: hitung boot dan pulihkan setpoint (namespace terpisah dari project 1)
+  prefs.begin("duaiot", false);
+  bootCount = prefs.getUInt("boot", 0) + 1;
+  prefs.putUInt("boot", bootCount);
+  setpoint = prefs.getFloat("sp", SETPOINT_DEFAULT);
+  resetReason = resetReasonText(esp_reset_reason());
+  Serial.printf("Boot #%u, reset: %s, setpoint: %.0f lx\n",
+                (unsigned)bootCount, resetReason, setpoint);
+
+  snprintf(topicTlm, sizeof(topicTlm), "%s/tlm", SITE_BASE);
+  snprintf(topicSta, sizeof(topicSta), "%s/sta", SITE_BASE);
+  snprintf(topicCmd, sizeof(topicCmd), "%s/cmd", SITE_BASE);
+  snprintf(topicAck, sizeof(topicAck), "%s/ack", SITE_BASE);
+  // Awalan "node02" agar tidak bentrok dengan project 1 bila memakai ESP32 yang sama
+  snprintf(clientId, sizeof(clientId), "node02-%08lx", (unsigned long)(uint32_t)ESP.getEfuseMac());
+  snprintf(willMsg, sizeof(willMsg), "{\"status\":\"offline\",\"boot\":%u}", (unsigned)bootCount);
+
+  printLine(0, "Monitor Cahaya");
+  printLine(1, "Boot #" + String(bootCount) + " " + resetReason);
+
+  // WiFi tidak ditunggu: pengukuran dan buffer tetap jalan walau WiFi mati
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.onEvent(onWifiEvent);
+  Serial.printf("[WiFi] menghubungkan ke \"%s\"\n", WIFI_SSID);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  lastWifiAttempt = millis();
+
+  mqtt.setServer(MQTT_HOST, MQTT_PORT)
+      .setCredentials(MQTT_USER, MQTT_PASS)
+      .setClientId(clientId)
+      .setCleanSession(true)
+      .setKeepAlive(15)
+      .setWill(topicSta, 1, true, willMsg)
+      .onConnect(onMqttConnect)
+      .onDisconnect(onMqttDisconnect)
+      .onMessage(onMqttMessage)
+      .onPublish(onMqttPublish);
+
+  delay(1500);
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  maintainWifi(now);
+  maintainMqtt(now);
+  mqtt.loop();
+  flushBuffer();
+
+  if (now - lastRead >= READ_INTERVAL_MS) {
+    lastRead = now;
+
+    if (!sensorReady && now - lastSensorInit >= SENSOR_RETRY_MS) {
+      lastSensorInit = now;
+      initSensor();
+    }
+
+    float lux = sensorReady ? lightMeter.readLightLevel() : -1;
+    sensorOk = (lux >= 0);   // library mengembalikan nilai negatif saat error
+    if (sensorOk) {
+      lastLux = lux;
+    } else if (sensorReady) {
+      Serial.println("Gagal membaca BH1750. Cek wiring I2C.");
+      sensorReady = false;   // inisialisasi ulang di putaran berikutnya
+      lastSensorInit = now;
+    }
+    updateLcd();
+  }
+
+  if (now - lastRecord >= RECORD_INTERVAL_MS) {
+    lastRecord = now;
+    if (sensorOk) {
+      Record r = { (uint32_t)now, nextSeq++, lastLux, setpoint };
+      if (!ringPush(r)) {
+        Serial.printf("Buffer penuh, record tertua dibuang (total drop: %u)\n",
+                      (unsigned)droppedCount);
+      }
+      Serial.printf("Rec seq=%u L=%.1f lx | buf=%u antrean=%u acked=%u | wifi=%d mqtt=%s\n",
+                    (unsigned)r.seq, r.lux, (unsigned)ringCount,
+                    (unsigned)mqtt.queueSize(), (unsigned)ackedCount,
+                    (int)WiFi.status(),
+                    mqtt.connected() ? "ON" : (mqtt.disconnected() ? "OFF" : "CONNECTING"));
+    }
+  }
+}
