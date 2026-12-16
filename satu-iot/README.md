@@ -7,9 +7,9 @@ pelanggan cukup **scan QR, pilih Wi-Fi, ketik password Wi-Fi**, lalu perangkat o
 |---|---|
 | Hardware | ESP32 DevKit 38 pin + DHT22 + LCD 20x4 I2C |
 | Serial | `TMP-LAB-00001` (produk `TMP`) |
-| Firmware | **1.2.0** (setup Wi-Fi lewat Bluetooth) |
+| Firmware | **1.2.1** (setup Wi-Fi lewat Bluetooth) |
 | Kontrak | Kontrak Perangkat-Server v1, repo [iot-contract](https://github.com/Syar02/iot_commissioning) |
-| Status | Setup Wi-Fi lewat BLE **lulus uji di hardware** (2026-12-11); conformance 1.2.0 belum dijalankan |
+| Status | Setup Wi-Fi lewat BLE **lulus uji di hardware** (1.2.0: 2026-12-11; 1.2.1: 2026-12-14, 4/4); conformance 1.2.1 lulus 12/12 (2026-12-14) |
 
 > Video demo: *(tautan menyusul, lihat [dokumentasi/daftar-shot-video.md](dokumentasi/daftar-shot-video.md))*
 
@@ -25,7 +25,7 @@ Diagram: `diagram/alur-pabrik-ke-klien-v2.jpg` di root repo (salinan lokal saja,
 | 2. Dinyalakan: belum ada Wi-Fi, masuk mode setup BLE | **Jalan** (1.2.0) |
 | 3. Klaim: scan QR di aplikasi, `POST /claims` ke backend | **Belum ada.** Backend dan aplikasi sendiri belum dibuat. |
 | 4. Setup Wi-Fi lewat BLE, dikunci kode klaim (PoP) | **Jalan** (1.2.0), memakai aplikasi Espressif sebagai pengganti sementara |
-| 5. Online: login MQTT, kirim data | **Jalan.** Lulus conformance 12/12 di 1.1.0. |
+| 5. Online: login MQTT, kirim data | **Jalan.** Lulus conformance di 1.1.0 dan 1.2.0 (T01–T13). |
 
 ---
 
@@ -95,7 +95,13 @@ Sejak 1.2.0, SSID/password Wi-Fi tidak lagi dibaca dari `secrets.h`.
 
 ```bash
 /usr/bin/python3 produksi/buat_label.py secrets.h produksi/label-TMP-LAB-00001.png
+# dua-iot (dari root repo), argumen ke-3 = judul di label:
+/usr/bin/python3 satu-iot/produksi/buat_label.py dua-iot/secrets.h dua-iot/produksi/label-LUX-LAB-00002.png "Monitor Cahaya"
 ```
+
+Butuh modul `qrcode` dan Pillow. Per 2026-12-16 `/usr/bin/python3` belum punya `qrcode`; label LUX dibuat dengan
+venv sementara (`/usr/bin/python3 -m venv <folder>` lalu `pip install qrcode Pillow`). Isi QR tidak dicetak ke layar
+karena memuat kode klaim.
 
 Isi QR saat ini memakai format aplikasi Espressif (`{"ver":"v1","name":"PROV_<serial>","pop":"<kode klaim>","transport":"ble"}`).
 Di produk jadi, isi QR diganti URL klaim `https://<domain>/c?s=<serial>&k=<kode>`.
@@ -114,7 +120,7 @@ Di produk jadi, isi QR diganti URL klaim `https://<domain>/c?s=<serial>&k=<kode>
 
 ## Komunikasi
 
-Perangkat bicara **MQTT** ke broker (lab: `192.168.1.25:1884`, tanpa TLS; produksi direncanakan 8883 + TLS).
+Perangkat bicara **MQTT** ke broker (lab: `192.168.1.8:1884`, tanpa TLS; produksi direncanakan 8883 + TLS).
 Client ID dan username = serial. Topic mengikuti kontrak v1:
 
 | Topic | Isi |
@@ -141,7 +147,7 @@ Broker lab Mosquitto 2.1.4, Wi-Fi rumah 2,4 GHz, ponsel iPhone dan Android.
 | Online MQTT setelah setup | Lulus | `MQTT terhubung` sekitar 7 detik setelah data Wi-Fi diterima |
 | Bluetooth berhenti setelah setup selesai | Lulus | `[Setup] mode setup BLE selesai` |
 | Data selama offline terkirim setelah online | Lulus | 7 record di buffer terkirim (`acked=8`), `seq` berurutan |
-| Conformance T01–T14 | **Belum** | |
+| Conformance T01–T14 | Lulus (2026-12-14) | Lihat bagian berikut |
 
 Potongan log (kode klaim dihapus):
 
@@ -156,6 +162,40 @@ MQTT terhubung sebagai TMP-LAB-00001 (buffer: 7 record)
 Rec seq=8 T=26.9 H=55.5 | buf=1 antrean=0 acked=8 | wifi=3 mqtt=ON
 ```
 
+### Uji lanjutan 1.2.0 (2026-12-14)
+
+Broker lab di `192.168.1.8:1884`, Wi-Fi kantor 2,4 GHz, iPad (nRF Connect + ESP BLE Provisioning).
+
+| Uji | Hasil | Bukti |
+|---|---|---|
+| Conformance T01–T12, `--test-cfg` | Lulus 12/12 | `conformance.py` kode keluar 0; T11 (`EXPIRED`) ikut lolos karena jam sudah sinkron |
+| T13 LWT (daya dicabut) | Lulus | status `offline` retained, sesuai schema |
+| T14 event | Dilewati | tidak ada event selama uji (wajar) |
+| Tahan BOOT 5 s → mode setup → BLE terlihat → setup Wi-Fi | Lulus **2/2** | `PROV_TMP-LAB-00001` terlihat di nRF Connect (service `021A9004-…`), provisioning berhasil. Target 5 kali belum tercapai. |
+| Status `online` di `dev/<serial>/sta` setelah setup BLE | **Gagal (bug)** | Boot 27–29: telemetri masuk dan LCD `ON`, tetapi tidak ada satu pun `online`; status retained tertinggal `offline`. Setelah tekan EN tanpa BLE (boot 30), `online` terkirim normal. |
+
+**Penyebab bug status (dari kode sumber, belum dibuktikan dengan log heap):** setelah setup, MQTT tersambung
+saat BLE (Bluedroid) masih aktif. espMqttClient 1.7.3 tidak membuat paket jika blok heap terbesar di bawah
+16 KB (`EMC_MIN_FREE_MEMORY`, `Packets/Packet.cpp`), dan `onConnect` hanya mencoba sekali tanpa cek hasil.
+Subscribe `cmd`/`cfg` di `onConnect` memakai jalur yang sama, jadi kemungkinan ikut gagal. Telemetri tetap masuk
+karena dikirim ulang dari buffer. Diperbaiki di 1.2.1.
+
+## Hasil uji firmware 1.2.1 (2026-12-14)
+
+Lingkungan sama dengan uji lanjutan 1.2.0. Status dicatat dengan `mosquitto_sub` (topic `sta`/`evt`, dengan waktu).
+
+| Uji | Hasil | Bukti |
+|---|---|---|
+| Boot normal (Wi-Fi tersimpan) setelah upload | Lulus | `online` boot 31 `fw 1.2.1` di detik yang sama dengan Last Will boot 30; telemetri sesudahnya |
+| Tahan BOOT 5 s → setup BLE → status `online` | Lulus **4/4** | boot 32, 33, 34: `online` (`reset SOFTWARE`) 1–18 s setelah `offline` sebelumnya. Di 1.2.0: 0/2. |
+| BOOT → mode setup → cabut-colok → setup BLE | Lulus | boot 35 (mode setup, tanpa MQTT) → boot 36 `online` (`reset POWERON`) |
+| Conformance T01–T12, `--test-cfg`, tepat setelah setup BLE (boot 36) | Lulus 12/12 | kode keluar 0. T03–T12 lolos, jadi subscribe `cmd`/`cfg` juga berhasil setelah setup BLE. |
+| T13 LWT | Tidak diulang | Mekanisme Last Will tidak berubah; `offline` terlihat benar di setiap percobaan |
+
+Belum diamati karena log Serial tidak disimpan: angka heap di baris `MQTT terhubung` / `[MQTT] status online terkirim`
+(bukti akhir penyebab bug 1.2.0), hilangnya `E wifi:sta is connecting`, dan coba ulang 2 s setelah `reason=208`.
+Target uji BOOT 5 kali: data broker menunjukkan 4 siklus.
+
 ---
 
 ## Pemecahan masalah
@@ -165,22 +205,28 @@ Rec seq=8 T=26.9 H=55.5 | buf=1 antrean=0 acked=8 | wifi=3 mqtt=ON
 | `Sketch too big` (sekitar 137%) | Partition Scheme kembali ke default 1,2 MB | Pilih **Minimal SPIFFS**, lalu compile ulang (sekitar 91%) |
 | LCD `OFF` terus, Wi-Fi sudah dapat IP | Broker belum berjalan | Nyalakan broker. Perangkat mencoba ulang dengan jeda yang naik sampai 300 s (±20%), jadi tekan **EN** agar langsung mencoba. |
 | Aplikasi: *No device found* / *Device could not be scanned*, daftar "I don't have a QR code" kosong | ESP32 tidak memancarkan Bluetooth | Pastikan LCD dalam mode setup. Set Core Debug Level = Error, upload ulang, lalu cari error `BT`/`BLE` di Serial Monitor. Cek dengan nRF Connect. |
-| Log `[WiFi] terputus, reason=208` | Router dengan PMF (802.11w) masih mencatat sesi lama sebelum reset | Tidak perlu tindakan. Firmware mencoba ulang tiap 10 s dan tersambung. |
-| Log `E wifi:sta is connecting, cannot set config` | `WiFi.begin()` dipanggil dua kali saat boot | Kosmetik, tidak berdampak. Akan dirapikan di 1.2.1. |
+| Log `[WiFi] terputus, reason=208` | Router dengan PMF (802.11w) masih mencatat sesi lama sebelum reset (`WIFI_REASON_ASSOC_COMEBACK_TIME_TOO_LONG`) | Tidak perlu tindakan. Sejak 1.2.1 coba ulang pertama 2 s, berikutnya tiap 10 s (1.2.0: tiap 10 s). |
+| Log `E wifi:sta is connecting, cannot set config` (fw 1.2.0) | `WiFi.begin()` dipanggil dua kali saat boot | Kosmetik, tidak berdampak. Dihapus di 1.2.1. |
+| LCD `OFF`, log `MQTT terputus, alasan=7` berulang | Broker mati, atau IP PC berubah sehingga tidak sama dengan `MQTT_HOST` | Nyalakan broker. Jalankan `broker/cek-ip-broker.sh` (dari WSL): skrip menunjukkan apakah broker jalan dan IP PC masih sama dengan firmware. Setup Wi-Fi ulang tidak perlu. |
 | `[Setup] gagal: password Wi-Fi salah` | Password salah | Kirim ulang dari aplikasi; tidak perlu restart perangkat |
+| LCD `ON` dan telemetri masuk, tetapi dashboard/status `sta` tetap `offline` (fw 1.2.0, tepat setelah setup BLE) | Status `online` gagal dikirim saat BLE masih aktif (memori) | Tekan **EN** sekali, atau upload 1.2.1 (sudah diperbaiki). |
+| LCD baris 4 menampilkan ` .. ` lama (fw 1.2.1) | MQTT tersambung tetapi status `online` belum terkirim | Lihat log `[MQTT] gagal kirim: …` dan angka heap-nya. Firmware mencoba ulang tiap 1 s. |
 
 ---
 
 ## Catatan terbuka
 
-1. **Bluetooth tidak memancar di percobaan pertama** (masuk mode setup lewat tombol BOOT). Percobaan kedua,
-   setelah upload ulang, berhasil. Penyebabnya belum diketahui. Uji ulang lewat tombol BOOT beberapa kali sebelum dianggap stabil.
-2. **Kode klaim tercetak di Serial Monitor** (QR dan URL). Untuk produksi, jangan cetak PoP; QR hanya ada di label fisik.
-   Kode klaim TMP-LAB-00001 sudah terlihat di catatan uji, jadi ganti saat pindah ke pengisian NVS.
-3. **Kandidat 1.2.1:** hapus `WiFi.begin()` ganda; coba ulang lebih cepat (sekitar 2 s) setelah `reason=208`;
-   sembunyikan PoP dari log.
-4. **Conformance** 1.2.0 untuk `TMP-LAB-00001` belum dijalankan.
-5. `secrets.example.h` masih memuat `WIFI_SSID`/`WIFI_PASS` (sudah diberi keterangan tidak dipakai sejak 1.2.0); bisa dihapus di 1.2.1.
+1. **Bluetooth tidak memancar di percobaan pertama** (2026-12-11, masuk mode setup lewat tombol BOOT). Percobaan kedua,
+   setelah upload ulang, berhasil. Penyebabnya belum diketahui. Sejak itu tidak muncul lagi dalam 6 percobaan
+   (1.2.0: 2/2, 1.2.1: 4/4, tanpa upload ulang). Dipantau; jika muncul lagi, cek nRF Connect sebelum menekan EN.
+2. **Kode klaim TMP-LAB-00001 sudah terlihat** di catatan uji dan screenshot lama, jadi harus diganti (kode baru + label baru).
+   Sejak 1.2.1 kode klaim tidak lagi dicetak ke Serial; QR hanya di label fisik.
+3. **Bukti penyebab bug status 1.2.0** (heap < 16 KB saat BLE aktif) belum diambil dari log Serial 1.2.1. Perbaikannya
+   sudah terbukti (4/4), jadi ini hanya untuk melengkapi catatan.
+4. **Alamat broker ditanam di firmware** (`MQTT_HOST` = `192.168.1.8`; pada 2026-12-14 berubah dua kali: `.25` → `.30` → `.8`).
+   Tidak ada akses admin router, jadi IP PC tidak bisa direservasi dan bisa berubah setelah PC mati lama; cek dengan
+   `broker/cek-ip-broker.sh` dan upload ulang bila berubah. Rencana berikutnya: cari broker lewat mDNS (nama PC) agar tidak perlu upload ulang.
+   Untuk produksi, gunakan nama domain (bersama TLS 8883), bukan IP lokal.
 
 ---
 
@@ -188,6 +234,8 @@ Rec seq=8 T=26.9 H=55.5 | buf=1 antrean=0 acked=8 | wifi=3 mqtt=ON
 
 | Versi | Perubahan |
 |---|---|
+| 1.3.0 | Diuji 2026-12-16 di broker cloud EMQX: online, BOOT 3/3, data utuh (temuan BLE dan heap di [PROGRESS.md](../PROGRESS.md#temuan-dan-perbaikan)). Broker dipilih di `secrets.h` (`MQTT_HOST/PORT/TLS`); TLS dengan root CA `emqx_ca.h`, batas waktu sambung 10 s dan handshake 15 s; diagnostik `d` di telemetri untuk burn-in; watchdog `loop()` 60 s. Lihat [burnin/SKEMA.md](../burnin/SKEMA.md). |
+| 1.2.1 | Diuji 2026-12-14: setup BLE 4/4 dengan status `online`, conformance 12/12. Perbaikan status `online` setelah setup BLE (MQTT disambung setelah BLE selesai; status dan subscribe dicoba ulang; heap dicatat di log); LCD `ON` hanya setelah status terkirim (`..` = menunggu); `WiFi.begin()` ganda dihapus; coba ulang Wi-Fi 2 s setelah putus; kode klaim/QR tidak lagi dicetak ke Serial; `WIFI_SSID/PASS` dihapus dari `secrets.example.h` |
 | 1.2.0 | Setup Wi-Fi lewat BLE (WiFiProv, security 1, PoP = kode klaim, nama `PROV_<serial>`); tombol BOOT 5 detik untuk ganti Wi-Fi; wajib Partition Scheme Minimal SPIFFS |
 | 1.1.0 | Mengikuti kontrak v1 lewat library IotContract (topic `dev/<serial>/…`); Wi-Fi dari `secrets.h`. Lulus conformance 12/12 dan uji LWT. |
 | 1.0.0 | Versi awal (topic lama). Lihat `arsip/fw-1.0.0.ino.txt`. |

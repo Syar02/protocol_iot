@@ -9,7 +9,9 @@ Di produk jadi, isi QR diganti URL klaim milik kita:
     https://<domain>/c?s=<serial>&k=<kode klaim>
 dan aplikasi kita sendiri yang membacanya (klaim ke backend, lalu setup BLE).
 
-Butuh: Pillow, qrcode.   Pakai: python buat_label.py ../secrets.h label.png
+Butuh: Pillow, qrcode.   Pakai: python buat_label.py ../secrets.h label.png ["Monitor Suhu"]
+Argumen ke-3 (opsional) = judul produk di label, mis. "Monitor Cahaya" untuk dua-iot.
+Isi QR berisi kode klaim, jadi tidak dicetak ke layar.
 """
 import json
 import re
@@ -39,6 +41,7 @@ def font(nama, ukuran):
 def main():
     secrets_h = sys.argv[1] if len(sys.argv) > 1 else "../secrets.h"
     keluar = sys.argv[2] if len(sys.argv) > 2 else "label.png"
+    judul = sys.argv[3] if len(sys.argv) > 3 else "Monitor Suhu"
     serial = baca_define(secrets_h, "DEVICE_SERIAL")
     kode = baca_define(secrets_h, "CLAIM_CODE")
 
@@ -58,7 +61,7 @@ def main():
     label.paste(gambar_qr, (30, 40))
 
     x = 580
-    d.text((x, 60), "Monitor Suhu", font=font("segoeuib.ttf", 44), fill="#111827")
+    d.text((x, 60), judul, font=font("segoeuib.ttf", 44), fill="#111827")
     d.text((x, 130), "Serial", font=font("segoeui.ttf", 28), fill="#6b7280")
     d.text((x, 165), serial, font=font("segoeuib.ttf", 38), fill="#111827")
     d.text((x, 240), "Kode klaim", font=font("segoeui.ttf", 28), fill="#6b7280")
@@ -70,7 +73,6 @@ def main():
 
     label.save(keluar)
     print("Label dibuat:", keluar)
-    print("Isi QR:", payload)
 
 
 if __name__ == "__main__":
